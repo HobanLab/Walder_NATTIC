@@ -7,8 +7,6 @@ output:
 ---
 
 ```{r, warning=FALSE, message=FALSE, echo=FALSE}
-### Load packages and functions, this is hidden form the report
-
 # Load required libraries:
 library(tidyr)
 library(dplyr)
@@ -40,10 +38,9 @@ indNe_data <- read.csv("indNe_data.csv")
 ```
 
 ```{r, echo=FALSE}
-indicators_full$taxon
-# Total number of rows
+# List all taxa, number or rows, and number of unique rows
+sort(indicators_full$taxon)
 length(indicators_full$taxon)
-# Number of unique rows (i.e. species assessed)
 length(unique(indicators_full$taxon))
 # Find species with multi-assessments
 indicators_full$taxon[which(duplicated(indicators_full$taxon))]
