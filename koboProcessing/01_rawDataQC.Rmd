@@ -38,7 +38,7 @@ Useful custom functions
 Output from KoboToolbox in .csv format as downloaded using [these instructions](https://ccgenetics.github.io/guidelines-genetic-diversity-indicators/docs/5_Data_collection/Kobo_toolbox_help.html). 
 
 ```{r}
-kobo_file="koboForms/NATTIC_KOBO_2026-11-13.csv"
+kobo_file="koboForms/NATTIC_KOBO_2026-11-30.csv"
 ```
 Should records that need manual review and potentially correction be removed or kept in the exported "clean" data?. True to keep, false to filter them. Defaults to FALSE
 ```{r}
@@ -49,28 +49,15 @@ keep_to_check=TRUE #true to keep, false to filter them.
 Get Kobo raw output data:
 ```{r, results='hide'}
 # kobo_file variable is defined at the start of this script; it should be csv file
-kobo_output<-read.csv(file=kobo_file, sep=";", header=TRUE) %>%
+kobo_output <- read.csv(file=kobo_file, sep=";", header=TRUE) %>%
 
 # Add  taxon column, which is a combination of genus and species names
 mutate(taxon=(utile.tools::paste(genus, species, subspecies_variety, na.rm=TRUE))) %>%
     # remove white space at the end of the name
     mutate(taxon=str_trim(taxon, "right"))
 ```
-Filter out records which were marked as "not_approved" in the manual Kobo validation interface (this means country assessors determined the is something wrong with that particular record).
 
-NOTE: These lines are leading to the loss of all data in the `kobo_output` object--so, commenting out for now.
-```{r}
-# # check if any species is flagged as "validation_status_not_approved"
-# kobo_output %>%
-#       filter(X_validation_status=="validation_status_not_approved")  %>%
-#             select(country_assessment, name_assessor, taxon)
-# 
-# # omit those records from data:
-# kobo_output<- kobo_output %>%
-#             filter(X_validation_status!="validation_status_not_approved")
-```
-
-### Filter out any sort of tests
+### Filter out any sort of tests (currently, this removes no rows from the data)
 ```{r, results='hide'}
 # Select likely columns to say "test"
 cols= c("name_assessor", "email_assessor", "genus", "species", "subspecies_variety",
@@ -101,8 +88,55 @@ kobo_output <- kobo_output %>%
   filter(!taxon %in% excludedTaxa)
 ```
 
-### Filter out additional Torreya taxifolia submission
-Torreya taxifolia was assessed twice, but not as a multi-assessment. The assessment from Roberta needs to removed prior to processing.
+### Filter out duplicate rows with different assessors
+There are several species which were assessed twice, by two different people. Typically, one of these assessments came early on in the project, and needs to be removed; those cases are handled here.
+
+#### Cercocarpus traskiae
+The assessment from Brenna needs to removed.
+```{r, results='hide'}
+# Find which rows Cercocarpus traskiae is found in
+which(kobo_output$taxon == "Cercocarpus traskiae")
+kobo_output$name_assessor[which(kobo_output$taxon == "Cercocarpus traskiae")]
+# Remove Torreya taxifolia submission from Roberta
+kobo_output <- 
+  kobo_output[-which(kobo_output$taxon == "Cercocarpus traskiae")[[1]],]
+```
+
+#### Consolea corallicola
+The assessment from Austin needs to removed.
+```{r, results='hide'}
+# Find which rows Consolea corallicola is found in
+which(kobo_output$taxon == "Consolea corallicola")
+kobo_output$name_assessor[which(kobo_output$taxon == "Consolea corallicola")]
+# Remove Consolea corallicola submission from Austin
+kobo_output <- 
+  kobo_output[-which(kobo_output$taxon == "Consolea corallicola")[[1]],]
+```
+
+#### Fremontodendron mexicanum
+The assessment from Emma needs to removed.
+```{r, results='hide'}
+# Find which rows Fremontodendron mexicanum is found in
+which(kobo_output$taxon == "Fremontodendron mexicanum")
+kobo_output$name_assessor[which(kobo_output$taxon == "Fremontodendron mexicanum")]
+# Remove Fremontodendron mexicanum submission from Emma
+kobo_output <- 
+  kobo_output[-which(kobo_output$taxon == "Fremontodendron mexicanum")[[2]],]
+```
+
+<!-- #### Pinus albicaulis -->
+<!-- The assessments from Austin and Sean need to removed. -->
+<!-- ```{r, results='hide'} -->
+<!-- # Find which rows Pinus albicaulis is found in -->
+<!-- which(kobo_output$taxon == "Pinus albicaulis") -->
+<!-- kobo_output$name_assessor[which(kobo_output$taxon == "Pinus albicaulis")] -->
+<!-- # Remove Pinus albicaulis submissions from Austin and Sean -->
+<!-- kobo_output <- -->
+<!--   kobo_output[-which(kobo_output$taxon == "Pinus albicaulis")[c(1,3)],] -->
+<!-- ``` -->
+
+#### Torreya taxifolia
+The assessment from Roberta needs to removed.
 ```{r, results='hide'}
 # Find which rows Torreya taxifolia is found in
 which(kobo_output$taxon == "Torreya taxifolia")[[1]]
@@ -141,21 +175,6 @@ summary(kobo_output$n_extant_populations)
 table(kobo_output$n_extant_populations)
 ```
 
-Plot histogram
-```{r, results='hide'}
-ggplot(kobo_output, aes(x=n_extant_populations))+
-      geom_histogram()
-```
-
-Zoom Plot histogram
-```{r, results='hide'}
-kobo_output %>%
-    filter(n_extant_populations>=0, n_extant_populations<25) %>%
-
-ggplot(., aes(x=n_extant_populations))+
-      geom_histogram()
-```
-
 Once -999 was replaced by NA there should be no negative number of populations (if they are, they are typos that need to be corrected).
 ```{r, results='hide'}
 kobo_output %>%
@@ -163,21 +182,21 @@ kobo_output %>%
       select(country_assessment, taxon, name_assessor, n_extant_populations, n_extinct_populations)
 ```
 
-Show which taxa (if any) have 0 (zero) extant populations. **Is this correct? needs to be manually checked**
+Show which taxa (if any) have 0 (zero) extant populations. These should be examined.
 ```{r, results='hide'}
 kobo_output %>%
       filter(n_extant_populations==0) %>%
       select(country_assessment, taxon, name_assessor, n_extant_populations, n_extinct_populations)
 ```
 
-Show which species (if any) have 999 extant populations. **Should this be -999? OR n_extinct pops??**
+Show which species (if any) have 999 extant populations (indicating an error)
 ```{r, results='hide'}
 kobo_output %>%
       filter(n_extant_populations==999) %>%
       select(country_assessment, taxon, name_assessor, n_extant_populations, n_extinct_populations)
 ```
 
-Show which species (if any) have 999 EXTINCT populations. **Should this be -999?**
+Show which species (if any) have 999 EXTINCT populations (indicating an error)
 ```{r, results='hide'}
 kobo_output %>%
       filter(n_extinct_populations==999) %>%
@@ -223,9 +242,7 @@ kobo_output$n_extant_populations[[which(kobo_output$taxon == "Quercus pacifica")
 ```
 
 ### Species names
-
 Genus, species and subspecies should be a single word, check if there are cases where it isn't. Only exception would be "var." or "subsp." in the subspecies_variety field: 
-
 ```{r, results='hide'}
 kobo_output %>% 
   filter(grepl(" ", genus) | 
@@ -236,7 +253,7 @@ kobo_output %>%
   # show only relevant columns
             select(country_assessment, name_assessor, taxon, genus, species, subspecies_variety)
 ```
-Put them in their own happy df with a column stating what is the likely problem:
+Separate these species into their own dataframe
 
 ```{r, results='hide'}
 check_taxon_names <- kobo_output %>% 
@@ -251,21 +268,18 @@ check_taxon_names <- kobo_output %>%
 ```
 
 ## Create a single file for assessors review:
-
 ```{r, results='hide'}
-to_check<-full_join(check_n_pops, check_GBIF) %>% full_join(check_taxon_names) %>%
+to_check <- full_join(check_n_pops, check_taxon_names) %>% 
   # show columns in desired order:
 select(country_assessment, name_assessor, taxon, need_to_check, n_extant_populations,
-         n_extinct_populations, GBIF_taxonID, genus, species, subspecies_variety)
+         n_extinct_populations, genus, species, subspecies_variety)
 
 # save file:
 write.csv(to_check, "kobo_output_tocheck.csv", row.names = FALSE, fileEncoding = "UTF-8")
 ```
 
-## Save the clean koboutput version, removing any taxa with issues:
-
+## Save the clean Kobo output version, removing any taxa with issues:
 Asks the user if they want to keep the taxa flagged in the previous step, or if they should be filtered out.
-
 ```{r, results='hide'}
 # keep_to_check variable is defined at the start of the script. It should be TRUE/FALSE
 if(keep_to_check==FALSE){
