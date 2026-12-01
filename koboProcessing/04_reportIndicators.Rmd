@@ -18,14 +18,12 @@ library(ggplot2)
 '%!in%' <- function(x,y)!('%in%'(x,y))
 
 # Custom colors
-
-## IUCN official colors
 # Assuming order of levels is: "re", "cr", "en", "vu", "nt", "lc", "dd", "not_assessed", "unknown" (for regional, and w/o "re" for global). Make sure to change the levels to that order before plotting.
 IUCNcolors<-c("brown2", "darkorange", "yellow", "green", "darkgreen", "darkgrey", "azure2", "bisque1")
 IUCNcolors_regional<-c("darkorchid2", "brown2", "darkorange", "yellow", "green", "darkgreen", "darkgrey", "azure2", "bisque1")
 
 ## nice soft ramp for taxonomic groups
-taxoncolors<-cividis(12) # same than using cividis(length(levels(as.factor(metadata$taxonomic_group))))
+taxoncolors<-cividis(12) # same than using 
 ```
 
 ## Raw data used
@@ -47,7 +45,7 @@ indicators_full$taxon[which(duplicated(indicators_full$taxon))]
 ```
 
 ```{r, echo=FALSE}
-# ALL SPECIES, NO COLLAPSING OF MULTI ASSESSMENTS
+# ALL SPECIES, NO HANDLING OF MULTI-ASSESSMENTS
 # How many species have non-NA Ne indicator values
 length(which(!is.na(indicators_full$indicatorNe)))
 length(which(is.na(indicators_full$indicatorNe)))
@@ -74,66 +72,50 @@ hist(indicators_full$indicatorPM[which(!is.na(indicators_full$indicatorPM))], ma
 ```
 
 ```{r, echo=FALSE}
-# AVERAGING MULTI ASSESSMENTS
+# HANDLING MULTI-ASSESSMENTS
 multiSp <- indicators_full$taxon[which(duplicated(indicators_full$taxon))]
-# Remove Pinus muricata: this species has two assessments, but from two different countries...
-multiSp <- multiSp[-9]
 
+# Print the original Ne and PM indicator values, for each multi-assessment
 for(i in 1:length(multiSp)){
   print(multiSp[[i]])
   print(indicators_full$indicatorNe[which(indicators_full$taxon == multiSp[[i]])])
   print(indicators_full$indicatorPM[which(indicators_full$taxon == multiSp[[i]])])
 }
+# The two Pinus species (albicaulis and muricata) aren't really multi-assessments in the proper sense...but for now we're just going to process them together
 
+# Make a copy of the complete indicators dataframe
+indicators_full_multi <- indicators_full
+
+# Loop through the multi-assessment species
 for(i in 1:length(multiSp)){
-  meanNe <- mean(indicators_multiAvg$indicatorNe[which(indicators_multiAvg$taxon == multiSp[[i]])])
+  # Drop the first instance of each multi-assessed species
+  indicators_full_multi <- indicators_full_multi[-which(indicators_full_multi$taxon == multiSp[[i]])[[1]],]
 }
 
-indicators_multiAvg <- indicators_full
-
-
-
-
 # How many species have non-NA Ne indicator values
-length(which(!is.na(indicators_full$indicatorNe)))
-length(which(is.na(indicators_full$indicatorNe)))
+length(which(!is.na(indicators_full_multi$indicatorNe)))
+length(which(is.na(indicators_full_multi$indicatorNe)))
 
-indicators_full$indicatorNe[which(!is.na(indicators_full$indicatorNe))]
+indicators_full_multi$indicatorNe[which(!is.na(indicators_full_multi$indicatorNe))]
 # Breakdown of 0 and 1 values
-length(which(indicators_full$indicatorNe[which(!is.na(indicators_full$indicatorNe))] == 0))
+length(which(indicators_full_multi$indicatorNe[which(!is.na(indicators_full_multi$indicatorNe))] == 0))
 
-length(which(indicators_full$indicatorNe[which(!is.na(indicators_full$indicatorNe))] == 1))
+length(which(indicators_full_multi$indicatorNe[which(!is.na(indicators_full_multi$indicatorNe))] == 1))
 
 # Histogram
-hist(indicators_full$indicatorNe[which(!is.na(indicators_full$indicatorNe))], main='Ne Indicator Values', xlab="Indicator Value")
+hist(indicators_full_multi$indicatorNe[which(!is.na(indicators_full_multi$indicatorNe))], main='NATTIC: Ne Indicator Values (Manual Assessment)', xlab="Indicator Value", ylab='Count', freq=TRUE)
 
 # How many species have non-NA PM indicator values
-length(which(!is.na(indicators_full$indicatorPM)))
-length(which(is.na(indicators_full$indicatorPM)))
+length(which(!is.na(indicators_full_multi$indicatorPM)))
+length(which(is.na(indicators_full_multi$indicatorPM)))
+# Breakdown of 0 and 1 values
+indicators_full_multi$indicatorPM[which(!is.na(indicators_full_multi$indicatorPM))]
 
-indicators_full$indicatorPM[which(!is.na(indicators_full$indicatorPM))]
-
-length(which(indicators_full$indicatorPM[which(!is.na(indicators_full$indicatorPM))] == 1))
+length(which(indicators_full_multi$indicatorPM[which(!is.na(indicators_full_multi$indicatorPM))] == 1))
 
 # Histogram
-hist(indicators_full$indicatorPM[which(!is.na(indicators_full$indicatorPM))], main='PM Indicator Values', xlab="Indicator Value")
+hist(indicators_full_multi$indicatorPM[which(!is.na(indicators_full_multi$indicatorPM))], main='NATTIC: PM Indicator Values (Manual Assessment)', xlab="Indicator Value", ylab='Count', freq=TRUE)
 ```
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 ```{r, echo=F, message=F, warning=F}
 # Optional step if you have several countries in the dataset
