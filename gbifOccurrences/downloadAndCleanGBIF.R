@@ -24,6 +24,9 @@
 #      a coordinate-precision filter, and the two dataset-level tests
 #      (cd_ddmm, cd_round). cc_outl, cd_ddmm, and cd_round are parallelized
 #      (see PARALLEL PLAN below)
+#   5. Filter spatial outliers (cc_outl) and records outside NatureServe's
+#      native states/provinces (US and Canada only)
+#   6. Spatially downsample species with excessive occurrences (max_occs)
 #
 # Requires a free GBIF account (https://www.gbif.org/user/profile) for
 # occ_download(). Store credentials once in your .Renviron (recommended):
@@ -35,14 +38,15 @@
 #   GBIF_EMAIL=your_email@example.com
 # ==============================================================================
 pacman::p_load(rgbif, taxize, CoordinateCleaner, dplyr, tidyr, countrycode,
-               readr, purrr, tibble, future, furrr, rnaturalearth, geosphere)
+               readr, purrr, tibble, future, furrr, rnaturalearth, geosphere,
+               httr2, sf)
 
 # %%% 1. Parameters ---------------------------------------------------------------
 setwd('/home/akoontz/Documents/Indicators/NATTIC/Code/gbifOccurrences/')
 species_file <- "speciesLists/SpeciesList_2026-11-17_33n.csv"   # one species name per row, no header
 out_dir      <- "runResults/gbif_clean_output"
 dir.create(out_dir, showWarnings = FALSE)
-year_range <- c(1976, 2026)
+year_range <- c(1955, 2025)
 
 # North America: US, Canada, Mexico + Caribbean (ISO 3166-1 alpha-2 codes)
 countries <- c(
@@ -55,19 +59,23 @@ countries <- c(
 # a much tighter value like 1-10 km is usually more appropriate.
 coord_uncertainty_km <- 10
 
-# ---- PARALLEL PLAN ---------------------------------------------------------------
+# ---- Parallel plan ----
 # Specify number of workers (low number, to leave space on the server)
 N_WORKERS <- min(18, future::availableCores() - 2)
 plan(multicore, workers = N_WORKERS)   # fork-based parallelization; Linux only
 FORCE_RERUN <- FALSE   # set TRUE to ignore existing checkpoints and redo everything
 
-# ---- Logging helper ---------------------------------------------------------------
+# ---- Logging helper ----
 log_msg <- function(...) {
   message(format(Sys.time(), "[%Y-%m-%d %H:%M:%S] "), ...)
 }
 script_start <- Sys.time()
 pdf(NULL)   # suppress default Rplots.pdf when running non-interactively
 log_msg("=== Pipeline started (", N_WORKERS, " parallel workers) ===")
+log_msg("Parameters:")
+log_msg("  Year range: ", year_range[1], "-", year_range[2])
+log_msg("  Coordinate uncertainty threshold: ", coord_uncertainty_km, " km")
+log_msg("  Countries: ", paste(countries, collapse = ", "))
 
 # %%% 2. Read species list -----------------------------------------------------
 species_list <- read_csv(species_file, col_names = "species", show_col_types = FALSE) %>%
@@ -137,7 +145,10 @@ get_gbif_synonyms <- function(key) {
 }
 get_pow_synonyms_optional <- function(sp) {
   tryCatch({
-    syn_df <- taxize::synonyms(sp, db = "pow")[[1]]
+    invisible(capture.output(
+      syn_df <- suppressMessages(taxize::synonyms(sp, db = "pow"))[[1]],
+      type = "output"
+    ))
     if (is.null(syn_df) || !is.data.frame(syn_df) || nrow(syn_df) == 0) return(character(0))
     name_col <- intersect(c("name", "fullName", "scientificName"), names(syn_df))[1]
     if (is.na(name_col)) return(character(0))
@@ -281,8 +292,7 @@ step_counts[["after_cc_cap"]] <- count_by_species(clean)
 clean <- cc_cen(clean)
 step_counts[["after_cc_cen"]] <- count_by_species(clean)
 # Filter occurrences with mismatches between geographic coordinates and additional country information 
-# Use 1:10m country and land polygons so that smaller islands (e.g. Channel Islands,
-# Guadalupe Island, Caribbean) are included and their occurrences are not falsely
+# Use 1:10m country and land polygons so smaller islands and their occurrences are included.
 # flagged by cc_coun.
 countries_10m <- ne_download(scale = 10, type = "countries", category = "cultural", returnclass = "sf")
 clean <- cc_coun(clean, iso3 = "countryCode", ref = countries_10m, ref_col = "ISO_A3_EH")
@@ -303,10 +313,14 @@ step_counts[["after_cc_dupl"]] <- count_by_species(clean)
 # is expanded from default.
 clean <- cc_inst(clean, value = "clean", buffer = 1000, verbose = TRUE)
 step_counts[["after_cc_inst"]] <- count_by_species(clean)
+# cc_urb: flag urban occurrences (according to urbanSV, a Spatial Vector from rnaturealearth)
+urbanSV <- ne_download(scale = 10, type = "urban_areas", category = "cultural", returnclass = "sf")
+clean <- cc_urb(clean, value="clean", ref=urbanSV, verbose=TRUE)
+step_counts[["after_cc_urb"]] <- count_by_species(clean)
 
 log_msg(nrow(dat) - nrow(clean), " records removed by record-level tests; ", nrow(clean), " remaining")
 
-# %%% 7b. cc_outl(), per-species with adaptive tdi --------------------------------
+# %%% 8a. Spatial outliers (cc_outl), per-species with adaptive tdi -----------------------
 # cc_outl(method = "distance") flags a record when its minimum distance to the
 # nearest conspecific exceeds `tdi` km. Rather than a single global tdi, we
 # compute a per-species threshold from the distribution of nearest-neighbor
@@ -323,10 +337,18 @@ nn_dist <- function(d, lon = "decimalLongitude", lat = "decimalLatitude") {
   diag(dm) <- NA
   apply(dm, 1, min, na.rm = TRUE)
 }
-# Parameters applied identically to every species
-nn_q     <- 0.75   # quantile of the species' NN distances
-nn_mltpl <- 3      # multiplier on that quantile
+# Parameters applied identically to every species. Increasing either nn_q
+# or nn_mltpl makes the filter less stringent
+nn_q     <- 0.9   # quantile of the species' NN distances
+nn_mltpl <- 3.0      # multiplier on that quantile
 min_occs <- 7      # species with fewer records skip outlier detection
+# Coordinates are rounded to this many decimal places and collapsed to unique
+# locations before outlier test, so near-duplicates don't count as nearest neighbor. 
+# 2 decimals = ~1.1 km. Flags mapped back to every record at that rounded location.
+round_dec <- 2
+
+log_msg("cc_outl parameters: nn_q = ", nn_q, ", nn_mltpl = ", nn_mltpl, ", min_occs = ", min_occs,
+        ", round_dec = ", round_dec)
 
 if (file.exists(outl_rds) && !FORCE_RERUN) {
   log_msg("Found existing cc_outl() flags at ", outl_rds, " -- loading from disk")
@@ -340,19 +362,26 @@ if (file.exists(outl_rds) && !FORCE_RERUN) {
   for (sp in unique(clean$species)) {
     idx <- which(clean$species == sp)
     d   <- clean[idx, ]
-    nn  <- nn_dist(d)
+    # Round coordinates and keep one record per rounded location
+    d$decimalLongitude <- round(d$decimalLongitude, round_dec)
+    d$decimalLatitude  <- round(d$decimalLatitude, round_dec)
+    loc_key <- paste(d$decimalLongitude, d$decimalLatitude)
+    u   <- d[!duplicated(loc_key), ]
+    nn  <- nn_dist(u)
     if (all(is.na(nn))) next
     
     tdi_sp <- nn_mltpl * unname(quantile(nn, nn_q, na.rm = TRUE))
-    log_msg("  ", sp, ": tdi = ", round(tdi_sp, 1), " km")
-    # Call cc_outl command, using set of custom tdi values
-    clean$outl_flag[idx] <- cc_outl(d,
-                                    species  = "species",
-                                    method   = "distance",
-                                    tdi      = tdi_sp,
-                                    min_occs = min_occs,
-                                    value    = "flagged",
-                                    verbose  = FALSE)
+    log_msg("  ", sp, ": tdi = ", round(tdi_sp, 1), " km (", nrow(u), " unique locations)")
+    # Call cc_outl command on unique rounded locations, using set of custom tdi values
+    u_flag <- cc_outl(u,
+                      species  = "species",
+                      method   = "distance",
+                      tdi      = tdi_sp,
+                      min_occs = min_occs,
+                      value    = "flagged",
+                      verbose  = FALSE)
+    # Map location-level flags back to all records at that location
+    clean$outl_flag[idx] <- u_flag[match(loc_key, loc_key[!duplicated(loc_key)])]
   }
   outl_flags <- tibble(row_id = clean$row_id, outl_flag = clean$outl_flag)
   clean$outl_flag <- NULL
@@ -365,7 +394,116 @@ clean <- clean %>%
 step_counts[["after_cc_outl"]] <- count_by_species(clean)
 log_msg(nrow(clean), " records remaining after cc_outl()")
 
-# %%% 8. Coordinate precision filter --------------------------------------------
+# %%% 8b. NatureServe state/province nativity filter -----------------------------
+# Removes US and Canadian records falling in a state/province where NatureServe Explorer does 
+# not list the species as native (native = TRUE). NatureServe has subnational data only for 
+# the US and Canada, so records in Mexico/Caribbean, or not inside exactly one US state/Canadian 
+# province polygon, are kept. Species with no clean NatureServe match, or no US/Canada 
+# subnational data, are skipped (kept). Name matching is by GBIF accepted name: exact scientificName 
+# first, then NatureServe synonyms (allScientificNames). All matches, and any that aren't
+# exact, are written to natureserve_name_matches.csv. API results are checkpointed.
+ns_rds <- file.path(out_dir, "natureserve_nativity.rds")
+ns_api <- "https://explorer.natureserve.org/api/data"
+
+# Search NatureServe species by name; returns a list of results (may be 0 or >1)
+ns_search <- function(name, match_against) {
+  body <- list(criteriaType  = "species",
+               textCriteria  = list(list(paramType = "textSearch", searchToken = name,
+                                         matchAgainst = match_against, operator = "equals")),
+               pagingOptions = list(page = 0, recordsPerPage = 100))
+  res <- request(ns_api) %>% req_url_path_append("speciesSearch") %>%
+    req_body_json(body) %>% req_retry(max_tries = 3) %>%
+    req_perform() %>% resp_body_json()
+  res$results
+}
+# Match one GBIF species name to a single NatureServe Element Global UID
+ns_match <- function(sp) {
+  tryCatch({
+    hits <- ns_search(sp, "scientificName"); type <- "exact"
+    if (length(hits) == 0) { hits <- ns_search(sp, "allScientificNames"); type <- "synonym" }
+    if (length(hits) == 0) type <- "none"
+    if (length(hits) > 1)  type <- "ambiguous"
+    tibble(species = sp, match_type = type,
+           ns_name = if (length(hits)) paste(map_chr(hits, "scientificName"), collapse = "; ") else NA_character_,
+           ns_uid  = if (length(hits)) paste(map_chr(hits, "uniqueId"), collapse = "; ") else NA_character_)
+  }, error = function(e) {
+    tibble(species = sp, match_type = paste("error:", conditionMessage(e)),
+           ns_name = NA_character_, ns_uid = NA_character_)
+  })
+}
+# US/Canada state/province nativity for one NatureServe taxon
+ns_subnations <- function(sp, uid) {
+  rec <- request(ns_api) %>% req_url_path_append("taxon", uid) %>%
+    req_retry(max_tries = 3) %>% req_perform() %>% resp_body_json()
+  nat <- keep(rec$elementNationals, function(n) n$nation$isoCode %in% c("US", "CA"))
+  map_dfr(nat, function(n) map_dfr(n$elementSubnationals, function(s) tibble(
+    species   = sp,
+    nation    = n$nation$isoCode,
+    subnation = s$subnation$subnationCode,
+    native    = isTRUE(s$speciesSubnational$native),
+    exotic    = isTRUE(s$speciesSubnational$exotic))))
+}
+# Read NatureServe matches and match to species list
+if (file.exists(ns_rds) && !FORCE_RERUN) {
+  log_msg("Found existing NatureServe nativity data at ", ns_rds, " -- loading from disk")
+  saved <- readRDS(ns_rds)
+  ns_matches <- saved$ns_matches
+  ns_native  <- saved$ns_native
+} else {
+  log_msg("Matching ", length(unique(clean$species)), " species to NatureServe Explorer...")
+  ns_matches <- map_dfr(unique(clean$species), ns_match)
+  usable     <- ns_matches %>% filter(match_type %in% c("exact", "synonym"))
+  ns_native  <- map2_dfr(usable$species, usable$ns_uid, function(sp, uid) {
+    tryCatch(ns_subnations(sp, uid), error = function(e) {
+      log_msg("  NatureServe taxon lookup failed for ", sp, ": ", conditionMessage(e)); NULL
+    })
+  })
+  if (nrow(ns_native) == 0) {
+    ns_native <- tibble(species = character(), nation = character(), subnation = character(),
+                        native = logical(), exotic = logical())
+  }
+  # NatureServe codes Newfoundland and Labrador separately; ISO combines them as NL
+  ns_native$subnation[ns_native$subnation %in% c("NF", "LB")] <- "NL"
+  saveRDS(list(ns_matches = ns_matches, ns_native = ns_native), ns_rds)
+}
+write_csv(ns_matches, file.path(out_dir, "natureserve_name_matches.csv"))
+for (i in which(ns_matches$match_type != "exact")) {
+  log_msg("  NatureServe match not exact -- ", ns_matches$species[i], ": ",
+          ns_matches$match_type[i], " (", ns_matches$ns_name[i], ")")
+}
+assessed_spp <- unique(ns_native$species)
+for (sp in setdiff(ns_matches$species[ns_matches$match_type %in% c("exact", "synonym")], assessed_spp)) {
+  log_msg("  ", sp, ": no US/Canada subnational data in NatureServe -- skipped")
+}
+
+# Assign each record to a US state or Canadian province (ISO 3166-2 suffix)
+admin1 <- ne_download(scale = 10, type = "states", category = "cultural", returnclass = "sf") %>%
+  filter(iso_a2 %in% c("US", "CA")) %>%
+  transmute(nation = iso_a2, subnation = sub("^[A-Z]{2}-", "", iso_3166_2)) %>%
+  st_make_valid()
+pts <- st_as_sf(clean[, c("decimalLongitude", "decimalLatitude")],
+                coords = c("decimalLongitude", "decimalLatitude"), crs = st_crs(admin1))
+s2_old <- sf_use_s2(FALSE)   # planar point-in-polygon; avoids s2 invalid-geometry errors
+hits <- suppressMessages(st_intersects(pts, admin1))
+sf_use_s2(s2_old)
+one <- lengths(hits) == 1    # points in no polygon (or >1) can't be assessed; kept
+rec_nation <- rec_sub <- rep(NA_character_, nrow(clean))
+rec_nation[one] <- admin1$nation[unlist(hits[one])]
+rec_sub[one]    <- admin1$subnation[unlist(hits[one])]
+
+# Keep records unless assessable and not in a NatureServe native state/province
+native_key <- with(ns_native[ns_native$native, ], paste(species, nation, subnation))
+assess  <- one & clean$species %in% assessed_spp
+ns_keep <- !assess | paste(clean$species, rec_nation, rec_sub) %in% native_key
+
+ns_removed <- tibble(species = clean$species, nation = rec_nation, subnation = rec_sub)[!ns_keep, ] %>%
+  count(species, nation, subnation, name = "n_removed")
+write_csv(ns_removed, file.path(out_dir, "natureserve_removed_by_species_state.csv"))
+clean <- clean[ns_keep, ]
+step_counts[["after_natureserve"]] <- count_by_species(clean)
+log_msg(sum(!ns_keep), " records removed by NatureServe nativity filter; ", nrow(clean), " remaining")
+
+# %%% 9. Coordinate precision filter --------------------------------------------
 # Records with no reported uncertainty are kept (NA), per the CoordinateCleaner
 # tutorial's convention; recommended to inspect these separately.
 clean <- clean %>%
@@ -375,7 +513,7 @@ step_counts[["after_precision"]] <- count_by_species(clean)
 log_msg(nrow(clean), " records remaining after precision filter (<= ",
         coord_uncertainty_km, " km)")
 
-# %%% 9. Dataset-level tests, parallelized by dataset -----------------------------
+# %%% 10. Dataset-level tests, parallelized by dataset -----------------------------
 # cd_ddmm() and cd_round() group by datasetKey, so chunks are built by
 # splitting whole datasets across workers.
 dataset_rds <- file.path(out_dir, "dataset_level_flags.rds")
@@ -486,9 +624,47 @@ step_counts[["after_cd_round"]] <- count_by_species(clean_final)
 
 log_msg(nrow(clean) - nrow(clean_final),
         " records removed for belonging to a flagged dataset (ddmm/rasterized tests)")
-log_msg(nrow(clean_final), " final cleaned records")
+log_msg(nrow(clean_final), " records remaining after dataset-level tests")
 
-# %%% 9b. Write per-species filtering summary ------------------------------------
+# %%% 11. Maximum occurrence filter (spatial downsampling) -------------------------
+# Species with more than max_occs occurrences are downsampled using an equal-area
+# grid (EPSG:6933) of thin_cell_km2 cells. One random occurrence per occupied cell
+# is always kept. If that leaves fewer than max_occs, randomly chosen extra
+# occurrences from shared cells are added back until exactly max_occs remain; if it
+# leaves more than max_occs, the one-per-cell set is randomly cut to max_occs.
+max_occs      <- 10000   # species with more occurrences than this are downsampled
+thin_cell_km2 <- 0.5     # area (km^2) of grid cells used for downsampling
+thin_seed     <- 42      # random seed, so downsampling is reproducible
+
+log_msg("Maximum occurrence filter parameters: max_occs = ", max_occs,
+        ", thin_cell_km2 = ", thin_cell_km2, ", thin_seed = ", thin_seed)
+
+set.seed(thin_seed)
+cell_m    <- sqrt(thin_cell_km2) * 1000   # grid cell side length, in meters
+sp_n      <- table(clean_final$species)
+big_spp   <- names(sp_n)[sp_n > max_occs]
+thin_keep <- rep(TRUE, nrow(clean_final))
+log_msg(length(big_spp), " species exceed ", max_occs, " occurrences and will be downsampled")
+
+for (sp in big_spp) {
+  idx <- sample(which(clean_final$species == sp))   # random order of this species' records
+  xy  <- st_coordinates(st_transform(
+    st_as_sf(clean_final[idx, c("decimalLongitude", "decimalLatitude")],
+             coords = c("decimalLongitude", "decimalLatitude"), crs = 4326), 6933))
+  cell    <- paste(floor(xy[, 1] / cell_m), floor(xy[, 2] / cell_m))
+  first   <- !duplicated(cell)                      # one random record per occupied cell
+  n_extra <- max(0, max_occs - sum(first))          # top-up needed to reach max_occs
+  keep    <- first | (!first & cumsum(!first) <= n_extra)
+  thin_keep[idx] <- keep & cumsum(keep) <= max_occs   # random cut if cells > max_occs
+  log_msg("  ", sp, ": ", length(idx), " -> ", sum(thin_keep[idx]),
+          " occurrences (", sum(first), " occupied cells)")
+}
+clean_final <- clean_final[thin_keep, ]
+step_counts[["after_max_occs"]] <- count_by_species(clean_final)
+log_msg(sum(!thin_keep), " records removed by maximum occurrence filter; ",
+        nrow(clean_final), " final cleaned records")
+
+# %%% 12a. Write per-species filtering summary ------------------------------------
 # Build a CSV where each row is a species and each column shows the occurrence
 # count after each pipeline step, so it's clear where records are being lost.
 all_species <- unique(dat_raw$species)
@@ -509,7 +685,7 @@ write_csv(filtering_summary, file.path(out_dir, "filtering_summary_by_species.cs
 log_msg("Filtering summary written to filtering_summary_by_species.csv (",
         nrow(filtering_summary), " species)")
 
-# %%% 10. Save outputs -----------------------------------------------------------
+# %%% 12b. Save outputs -----------------------------------------------------------
 # Rename column names, into a format more useful for GFS
 clean_final <- clean_final %>%
   select(-row_id) %>%
