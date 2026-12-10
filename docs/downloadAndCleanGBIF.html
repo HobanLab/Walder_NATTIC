@@ -1619,6 +1619,11 @@ files so that a re-run skips any stage whose checkpoint already exists,
 and certain steps are parallelized. The number of occurrences after each
 filtering step is tracked in the
 <code>filtering_summary_by_species.csv</code> output file.</p>
+<p><strong>Context</strong>: This script is used for “Automatic
+Indicator Assessments” within the NATTIC project. The GBIF occurrence
+files which are downloaded and cleaned in this script are passed onto
+the Genes from Space tool, which uses them for assessments of the Ne
+indicator.</p>
 <div id="gbif-credentials" class="section level2" number="1.1">
 <h2><span class="header-section-number">1.1</span> GBIF credentials</h2>
 <p><code>occ_download()</code> requires a free <a href="https://www.gbif.org/user/profile">GBIF account</a>. Store your

@@ -10,6 +10,10 @@ output:
     number_sections: true
     theme: flatly
     code_folding: show
+knit: (function(inputFile, encoding) { 
+      rmarkdown::render(inputFile,
+                        encoding = encoding, 
+                        output_dir = "../docs") })
 ---
 
 ```{r setup, include=FALSE}
@@ -43,6 +47,8 @@ server. Expensive stages are checkpointed to `.rds` files so that a
 re-run skips any stage whose checkpoint already exists, and certain
 steps are parallelized. The number of occurrences after each filtering
 step is tracked in the `filtering_summary_by_species.csv` output file.
+
+**Context**: This script is used for  "Automatic Indicator Assessments" within the NATTIC project. The GBIF occurrence files which are downloaded and cleaned in this script are passed onto the Genes from Space tool, which uses them for assessments of the Ne indicator.
 
 ## GBIF credentials
 
