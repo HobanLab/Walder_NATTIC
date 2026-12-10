@@ -9,9 +9,9 @@
 <meta http-equiv="X-UA-Compatible" content="IE=EDGE" />
 
 
-<meta name="author" content="Austin Koontz" />
+<meta name="author" content="Austin Koontz using Claude (Anthropic)" />
 
-<meta name="date" content="2026-09-11" />
+<meta name="date" content="2026-12-10" />
 
 <title>GBIF Occurrence Download &amp; CoordinateCleaner QC Pipeline</title>
 
@@ -1587,8 +1587,8 @@ border-radius: 0px;
 
 <h1 class="title toc-ignore">GBIF Occurrence Download &amp;
 CoordinateCleaner QC Pipeline</h1>
-<h4 class="author">Austin Koontz</h4>
-<h4 class="date">September 11, 2026</h4>
+<h4 class="author">Austin Koontz using Claude (Anthropic)</h4>
+<h4 class="date">December 10, 2026</h4>
 
 </div>
 
@@ -1601,19 +1601,24 @@ plant species occurrence records from the <a href="https://www.gbif.org/">Global
 <ol style="list-style-type: decimal">
 <li><strong>Download</strong> — submit a single server-side request to
 GBIF covering all target species, restricted to North America (U.S.,
-Canada, Mexico, and the Caribbean), the years 1975–2025, georeferenced
-records only, and excluding fossils and ex situ (botanical garden / zoo)
-specimens.</li>
+Canada, Mexico, and the Caribbean), the years 1955–2025, georeferenced
+records only, and excluding fossils, ex situ (botanical garden / zoo)
+specimens, and DNA samples.</li>
 <li><strong>Clean</strong> — apply the <a href="https://ropensci.github.io/CoordinateCleaner/">CoordinateCleaner</a>
 package’s suite of record-level and dataset-level quality tests to flag
 and remove problematic occurrences, along with a geoprivacy filter that
 removes records whose coordinates were intentionally obscured by the
-data provider.</li>
+data provider, a spatial outlier filter with adaptive per-species
+thresholds, a <a href="https://explorer.natureserve.org/">NatureServe</a> subnational
+nativity filter (US and Canada), and a spatial downsampling step for
+species with excessive occurrences.</li>
 </ol>
 <p>The pipeline is designed to run unattended in the background on a
 Linux server. Expensive stages are checkpointed to <code>.rds</code>
 files so that a re-run skips any stage whose checkpoint already exists,
-and certain steps are parallelized.</p>
+and certain steps are parallelized. The number of occurrences after each
+filtering step is tracked in the
+<code>filtering_summary_by_species.csv</code> output file.</p>
 <div id="gbif-credentials" class="section level2" number="1.1">
 <h2><span class="header-section-number">1.1</span> GBIF credentials</h2>
 <p><code>occ_download()</code> requires a free <a href="https://www.gbif.org/user/profile">GBIF account</a>. Store your
@@ -1630,19 +1635,22 @@ automatically:</p>
 <h1><span class="header-section-number">2</span> Setup</h1>
 <div id="load-packages" class="section level2" number="2.1">
 <h2><span class="header-section-number">2.1</span> Load packages</h2>
-<pre class="r"><code>pacman::p_load(rgbif, taxize, CoordinateCleaner, dplyr, countrycode, 
-               readr, purrr, tibble, future, furrr)</code></pre>
+<pre class="r"><code>pacman::p_load(rgbif, taxize, CoordinateCleaner, dplyr, tidyr, countrycode,
+               readr, purrr, tibble, future, furrr, rnaturalearth, geosphere,
+               httr2, sf)</code></pre>
 </div>
 <div id="parameters" class="section level2" number="2.2">
 <h2><span class="header-section-number">2.2</span> Parameters</h2>
 <p>Key parameters are set here. <code>coord_uncertainty_km</code> sets
 the maximum acceptable coordinate uncertainty; <a href="https://ropensci.github.io/CoordinateCleaner/articles/Cleaning_GBIF_data_with_CoordinateCleaner.html">CoordinateCleaner</a>
-uses 100 km, but for this project 10 km is used.</p>
-<pre class="r"><code>setwd(&#39;/home/akoontz/Documents/Indicators/Walder_Indicators/Code/gbifOccurrences/&#39;)
-species_file &lt;- &quot;speciesLists/SpeciesList_2026-08-20_40n_MexicanSpecies.csv&quot;   # one species name per row, no header
-out_dir      &lt;- &quot;gbif_clean_output&quot;
+uses 100 km, but for this project 10 km is used. The
+<code>species_file</code> and <code>out_dir</code> variables can be
+specified based on the run environment.</p>
+<pre class="r"><code>setwd(&#39;/home/akoontz/Documents/Indicators/NATTIC/Code/gbifOccurrences/&#39;)
+species_file &lt;- &quot;speciesLists/SpeciesList_2026-11-17_33n.csv&quot;   # one species name per row, no header
+out_dir      &lt;- &quot;runResults/gbif_clean_output&quot;
 dir.create(out_dir, showWarnings = FALSE)
-year_range &lt;- c(1975, 2025)
+year_range &lt;- c(1955, 2025)
 
 # North America: US, Canada, Mexico + Caribbean (ISO 3166-1 alpha-2 codes)
 countries &lt;- c(
@@ -1658,21 +1666,25 @@ coord_uncertainty_km &lt;- 10</code></pre>
 <div id="parallel-plan-and-logging" class="section level2" number="2.3">
 <h2><span class="header-section-number">2.3</span> Parallel plan and
 logging</h2>
-<p>This section sets up the number of cores to used for future
-parallelized steps.</p>
-<pre class="r"><code># ---- PARALLEL PLAN ---------------------------------------------------------------
-# Specify number of workers (low number, to leave space on the server)
+<p>This section sets up the number of cores used for parallelized steps
+(synonym enumeration, spatial outlier detection, and dataset-level
+tests).</p>
+<pre class="r"><code># Specify number of workers (low number, to leave space on the server)
 N_WORKERS &lt;- min(18, future::availableCores() - 2)
 plan(multicore, workers = N_WORKERS)   # fork-based parallelization; Linux only
 FORCE_RERUN &lt;- FALSE   # set TRUE to ignore existing checkpoints and redo everything
 
-# ---- Logging helper ---------------------------------------------------------------
+# ---- Logging helper ----
 log_msg &lt;- function(...) {
   message(format(Sys.time(), &quot;[%Y-%m-%d %H:%M:%S] &quot;), ...)
 }
 script_start &lt;- Sys.time()
 pdf(NULL)   # suppress default Rplots.pdf when running non-interactively
-log_msg(&quot;=== Pipeline started (&quot;, N_WORKERS, &quot; parallel workers) ===&quot;)</code></pre>
+log_msg(&quot;=== Pipeline started (&quot;, N_WORKERS, &quot; parallel workers) ===&quot;)
+log_msg(&quot;Parameters:&quot;)
+log_msg(&quot;  Year range: &quot;, year_range[1], &quot;-&quot;, year_range[2])
+log_msg(&quot;  Coordinate uncertainty threshold: &quot;, coord_uncertainty_km, &quot; km&quot;)
+log_msg(&quot;  Countries: &quot;, paste(countries, collapse = &quot;, &quot;))</code></pre>
 </div>
 </div>
 <div id="read-species-list" class="section level1" number="3">
@@ -1698,14 +1710,13 @@ be matched (<code>matchType</code> of <code>&quot;NONE&quot;</code> or
 records filed under synonyms of a matched accepted name, so no extra
 synonym-handling is needed for the download itself. However, when an
 input name is itself a synonym in GBIF’s backbone (indicated by
-<code>synonym == TRUE</code> in the backbone result), the downloaded
+<code>status == &quot;SYNONYM&quot;</code> in the backbone result), the downloaded
 records will be labeled with the <strong>accepted</strong> species name,
 not the input name. This step detects such cases and builds a
 <code>name_lookup</code> table mapping each input synonym to the
 accepted name GBIF will use, via <code>name_usage()</code>. This lookup
 is used later to label output filenames with both names.</p>
 <pre class="r"><code>log_msg(&quot;Matching &quot;, length(species_list), &quot; names to GBIF backbone...&quot;)
-
 backbone &lt;- name_backbone_checklist(species_list)
 
 # If there are any unmatched names, write these to a CSV
@@ -1714,7 +1725,6 @@ if (nrow(unmatched) &gt; 0) {
   log_msg(nrow(unmatched), &quot; names did not cleanly match the GBIF backbone; see unmatched_names.csv&quot;)
   write_csv(unmatched, file.path(out_dir, &quot;unmatched_names.csv&quot;))
 }
-
 accepted &lt;- backbone %&gt;% filter(matchType %in% c(&quot;EXACT&quot;, &quot;FUZZY&quot;))
 
 # Detect input names that are synonyms in GBIF&#39;s backbone. For these, the
@@ -1722,7 +1732,7 @@ accepted &lt;- backbone %&gt;% filter(matchType %in% c(&quot;EXACT&quot;, &quot;
 # input name. We detect them via the &#39;synonym&#39; column returned by
 # name_backbone_checklist(), and look up the accepted species name via
 # name_usage() so we can map input name -&gt; GBIF accepted name.
-synonym_rows &lt;- accepted %&gt;% filter(synonym == TRUE)
+synonym_rows &lt;- accepted %&gt;% filter(status == &quot;SYNONYM&quot;)
 name_lookup &lt;- tibble(input_name = character(), gbif_name = character())
 if (nrow(synonym_rows) &gt; 0) {
   name_lookup &lt;- map_dfr(seq_len(nrow(synonym_rows)), function(i) {
@@ -1737,14 +1747,12 @@ if (nrow(synonym_rows) &gt; 0) {
     }
   }) %&gt;% filter(input_name != gbif_name) %&gt;% distinct()
 }
-
 if (nrow(name_lookup) &gt; 0) {
   log_msg(nrow(name_lookup), &quot; input names are synonyms in GBIF&#39;s backbone:&quot;)
   for (i in seq_len(nrow(name_lookup))) {
     log_msg(&quot;  &quot;, name_lookup$input_name[i], &quot; -&gt; &quot;, name_lookup$gbif_name[i])
   }
 }
-
 log_msg(nrow(accepted), &quot; of &quot;, length(species_list),
         &quot; species matched to a GBIF backbone accepted usage&quot;)</code></pre>
 </div>
@@ -1761,7 +1769,9 @@ checked:</p>
 <li><strong>Kew’s Plants of the World Online</strong> (optional
 cross-check) — via <code>taxize::synonyms(db = &quot;pow&quot;)</code>, wrapped in
 <code>tryCatch</code> since this external API is known to block
-programmatic access.</li>
+programmatic access. Output from this call is suppressed (both
+<code>message()</code> and <code>cat()</code> progress bars) to keep
+logs clean.</li>
 </ol>
 <pre class="r"><code>get_gbif_synonyms &lt;- function(key) {
   tryCatch({
@@ -1770,33 +1780,31 @@ programmatic access.</li>
     unique(syn$canonicalName[!is.na(syn$canonicalName)])
   }, error = function(e) character(0))
 }
-
 get_pow_synonyms_optional &lt;- function(sp) {
   tryCatch({
-    syn_df &lt;- taxize::synonyms(sp, db = &quot;pow&quot;)[[1]]
+    invisible(capture.output(
+      syn_df &lt;- suppressMessages(taxize::synonyms(sp, db = &quot;pow&quot;))[[1]],
+      type = &quot;output&quot;
+    ))
     if (is.null(syn_df) || !is.data.frame(syn_df) || nrow(syn_df) == 0) return(character(0))
     name_col &lt;- intersect(c(&quot;name&quot;, &quot;fullName&quot;, &quot;scientificName&quot;), names(syn_df))[1]
     if (is.na(name_col)) return(character(0))
     unique(as.character(syn_df[[name_col]]))
   }, error = function(e) character(0))
 }
-
 log_msg(&quot;Enumerating synonyms for &quot;, nrow(accepted), &quot; species (&quot;, N_WORKERS, &quot; workers)...&quot;)
-
 synonym_table &lt;- accepted %&gt;%
   select(species = verbatim_name, usageKey) %&gt;%
   mutate(
     gbif_synonyms = future_map(usageKey, get_gbif_synonyms, .progress = FALSE),
     pow_synonyms  = future_map(species, get_pow_synonyms_optional, .progress = FALSE)
   )
-
 synonym_report &lt;- synonym_table %&gt;%
   mutate(
     gbif_synonyms = map_chr(gbif_synonyms, ~ paste(.x, collapse = &quot;; &quot;)),
     pow_synonyms  = map_chr(pow_synonyms, ~ paste(.x, collapse = &quot;; &quot;))
   )
 write_csv(synonym_report, file.path(out_dir, &quot;synonym_mapping.csv&quot;))
-
 gbif_keys &lt;- unique(accepted$usageKey)
 log_msg(length(gbif_keys), &quot; unique GBIF accepted taxon keys will be queried &quot;,
         &quot;(synonym occurrences are included automatically by GBIF&#39;s taxonKey filter)&quot;)</code></pre>
@@ -1832,7 +1840,7 @@ fields are available for the geoprivacy filter in the next step.</p>
 </tr>
 <tr class="odd">
 <td><code>year</code></td>
-<td>1975–2025</td>
+<td>1955–2025</td>
 </tr>
 <tr class="even">
 <td><code>hasCoordinate = TRUE</code></td>
@@ -1843,23 +1851,22 @@ fields are available for the geoprivacy filter in the next step.</p>
 <td>Exclude records GBIF has flagged for geospatial problems</td>
 </tr>
 <tr class="even">
-<td><code>basisOfRecord ≠ FOSSIL_SPECIMEN, LIVING_SPECIMEN</code></td>
-<td>Exclude fossils and ex situ specimens</td>
+<td><code>basisOfRecord ≠ FOSSIL_SPECIMEN, LIVING_SPECIMEN, MATERIAL_SAMPLE</code></td>
+<td>Exclude fossils, ex situ specimens, and DNA samples</td>
 </tr>
 </tbody>
 </table>
-<p>This step is <strong>checkpointed</strong>: if
+<p>After downloading, the GBIF citation is saved and the DWCA
+<code>.zip</code> archive (which contains XML metadata files not needed
+downstream) is deleted. This step is <strong>checkpointed</strong>: if
 <code>GBIF_occurrences_raw.rds</code> already exists, the download is
 skipped and cached data is loaded instead.</p>
 <pre class="r"><code>raw_rds &lt;- file.path(out_dir, &quot;GBIF_occurrences_raw.rds&quot;)
 
 if (file.exists(raw_rds) &amp;&amp; !FORCE_RERUN) {
-  
   log_msg(&quot;Found existing raw download at &quot;, raw_rds, &quot; -- loading from disk (skipping GBIF download)&quot;)
   dat_raw &lt;- readRDS(raw_rds)
-  
 } else {
-  
   download_key &lt;- occ_download(
     pred_in(&quot;taxonKey&quot;, gbif_keys),
     pred_in(&quot;country&quot;, countries),
@@ -1867,12 +1874,12 @@ if (file.exists(raw_rds) &amp;&amp; !FORCE_RERUN) {
     pred_lte(&quot;year&quot;, year_range[2]),
     pred(&quot;hasCoordinate&quot;, TRUE),
     pred(&quot;hasGeospatialIssue&quot;, FALSE),
-    pred_not(pred_in(&quot;basisOfRecord&quot;, c(&quot;FOSSIL_SPECIMEN&quot;, &quot;LIVING_SPECIMEN&quot;))),  # exclude fossils and ex situ (zoo/garden) specimens
+    pred_not(pred_in(&quot;basisOfRecord&quot;, c(&quot;FOSSIL_SPECIMEN&quot;, &quot;LIVING_SPECIMEN&quot;, &quot;MATERIAL_SAMPLE&quot;))),
     format = &quot;DWCA&quot;
   )
   log_msg(&quot;Download submitted: &quot;, download_key,
           &quot; -- waiting for GBIF to prepare it (status printed every 60s)...&quot;)
-  
+
   # status_ping controls how often occ_download_wait() polls and prints status,
   # so background progress is visible in run_log.txt
   occ_download_wait(download_key, status_ping = 60, quiet = FALSE)
@@ -1880,8 +1887,9 @@ if (file.exists(raw_rds) &amp;&amp; !FORCE_RERUN) {
   dat_raw &lt;- occ_download_import(dl_path)
   log_msg(nrow(dat_raw), &quot; raw occurrence records downloaded&quot;)
   saveRDS(dat_raw, raw_rds)
-  # Save the citation 
+  # Save the citation, then remove the DWCA .zip (XML metadata not needed)
   writeLines(format(gbif_citation(dl_path)), file.path(out_dir, &quot;gbif_citation.txt&quot;))
+  unlink(dl_path, recursive = TRUE)
 }</code></pre>
 </div>
 <div id="prepare-data-for-cleaning" class="section level1" number="7">
@@ -1895,9 +1903,30 @@ filtering, and records lacking coordinates are dropped.</p>
          coordinateUncertaintyInMeters, year, basisOfRecord,
          institutionCode, datasetKey,
          dataGeneralizations, informationWithheld) %&gt;%
-  filter(!is.na(decimalLongitude), !is.na(decimalLatitude))</code></pre>
-<div id="geoprivacy-filter" class="section level2" number="7.1">
-<h2><span class="header-section-number">7.1</span> Geoprivacy
+  filter(!is.na(decimalLongitude), !is.na(decimalLatitude))
+
+# Helper: per-species occurrence count (used throughout for filtering summary)
+count_by_species &lt;- function(df) {
+  df %&gt;% group_by(species) %&gt;% summarise(n = n(), .groups = &quot;drop&quot;) %&gt;%
+    tibble::deframe()
+}
+step_counts &lt;- list()</code></pre>
+<div id="material_sample-post-download-filter" class="section level2" number="7.1">
+<h2><span class="header-section-number">7.1</span> MATERIAL_SAMPLE
+post-download filter</h2>
+<p><code>MATERIAL_SAMPLE</code> records (DNA samples) are excluded
+server-side in the download predicate, but this post-download filter
+catches them if reusing a cached <code>.rds</code> from an earlier run
+that did not exclude them.</p>
+<pre class="r"><code>n_matsamp &lt;- sum(dat$basisOfRecord == &quot;MATERIAL_SAMPLE&quot;, na.rm = TRUE)
+if (n_matsamp &gt; 0) {
+  log_msg(n_matsamp, &quot; MATERIAL_SAMPLE records removed (DNA samples)&quot;)
+  dat &lt;- dat %&gt;% filter(basisOfRecord != &quot;MATERIAL_SAMPLE&quot;)
+}
+step_counts[[&quot;after_material_sample&quot;]] &lt;- count_by_species(dat)</code></pre>
+</div>
+<div id="geoprivacy-filter" class="section level2" number="7.2">
+<h2><span class="header-section-number">7.2</span> Geoprivacy
 filter</h2>
 <p>Some data providers intentionally obscure, randomize, or generalize
 coordinates for sensitive species. This step uses pattern matching on
@@ -1906,10 +1935,7 @@ the <code>dataGeneralizations</code> and
 records.</p>
 <p>A per-species tally of removed records is written to
 <code>geoprivacy_removed_by_species.csv</code>.</p>
-<pre class="r"><code># %%% 6b. Filter records with obscured/generalized coordinates for geoprivacy ---
-# Matches common phrases data providers use when coordinates have been
-# randomized, generalized, or obscured for sensitive-species protection.
-geoprivacy_pattern &lt;- paste(
+<pre class="r"><code>geoprivacy_pattern &lt;- paste(
   &quot;coordinate.*obscur&quot;, &quot;coordinate.*generaliz&quot;, &quot;coordinate.*randomiz&quot;,
   &quot;coordinate.*round&quot;, &quot;coordinate.*truncat&quot;, &quot;coordinate.*alter&quot;,
   &quot;location.*obscur&quot;, &quot;location.*generaliz&quot;, &quot;location.*randomiz&quot;,
@@ -1939,19 +1965,16 @@ dat &lt;- dat %&gt;%
   filter(!geoprivacy_flag) %&gt;%
   select(-dataGeneralizations, -informationWithheld, -geoprivacy_flag)</code></pre>
 </div>
-<div id="country-code-conversion-and-indexing" class="section level2" number="7.2">
-<h2><span class="header-section-number">7.2</span> Country code
+<div id="country-code-conversion-and-indexing" class="section level2" number="7.3">
+<h2><span class="header-section-number">7.3</span> Country code
 conversion and indexing</h2>
 <p>Country codes are converted from ISO 3166-1 alpha-2 (as GBIF
 provides) to alpha-3 (as <code>cc_coun()</code> requires), and a stable
 <code>row_id</code> is added for realigning parallel chunk results
 later.</p>
-<pre class="r"><code># ISO2 -&gt; ISO3, required by cc_coun()
-dat$countryCode &lt;- countrycode(dat$countryCode, origin = &quot;iso2c&quot;, destination = &quot;iso3c&quot;)
-
+<pre class="r"><code>dat$countryCode &lt;- countrycode(dat$countryCode, origin = &quot;iso2c&quot;, destination = &quot;iso3c&quot;)
 dat &lt;- as.data.frame(dat)
 dat$row_id &lt;- seq_len(nrow(dat))   # stable index, used to realign parallel chunk results
-
 log_msg(nrow(dat), &quot; records ready for cleaning&quot;)</code></pre>
 </div>
 </div>
@@ -1960,7 +1983,8 @@ log_msg(nrow(dat), &quot; records ready for cleaning&quot;)</code></pre>
 record-level tests</h1>
 <p>The <a href="https://ropensci.github.io/CoordinateCleaner/">CoordinateCleaner</a>
 package provides automated tests for common problems in species
-occurrence coordinates.</p>
+occurrence coordinates. Each test is run individually so per-species
+counts can be recorded for the filtering summary.</p>
 <table>
 <colgroup>
 <col width="40%" />
@@ -2005,57 +2029,291 @@ occurrence coordinates.</p>
 <td><code>cc_dupl()</code></td>
 <td>Exact duplicate records (same species, same coordinates)</td>
 </tr>
+<tr class="odd">
+<td><code>cc_inst()</code></td>
+<td>Coordinates near known biodiversity institutions (botanical gardens,
+herbaria, zoos, museums)</td>
+</tr>
+<tr class="even">
+<td><code>cc_urb()</code></td>
+<td>Coordinates falling in urban areas</td>
+</tr>
 </tbody>
 </table>
+<p>Both <code>cc_coun()</code> and <code>cc_sea()</code> use 1:10m <a href="https://www.naturalearthdata.com/">Natural Earth</a> polygons so
+that smaller islands and their occurrences are included. The 10m
+countries layer requires <code>ref_col = &quot;ISO_A3_EH&quot;</code> for the
+country-code column.</p>
 <pre class="r"><code>log_msg(&quot;Running record-level CoordinateCleaner tests...&quot;)
-
-clean &lt;- dat %&gt;%
-  cc_val() %&gt;%
-  cc_equ() %&gt;%
-  cc_cap() %&gt;%
-  cc_cen() %&gt;%
-  cc_coun(iso3 = &quot;countryCode&quot;) %&gt;%
-  cc_sea() %&gt;%
-  cc_zero() %&gt;%
-  cc_dupl()
+step_counts[[&quot;after_geoprivacy&quot;]] &lt;- count_by_species(dat)
+# Filter occurrences with invalid latitude/longitude coordinates
+clean &lt;- cc_val(dat)
+step_counts[[&quot;after_cc_val&quot;]] &lt;- count_by_species(clean)
+# Filter occurrences with equal latitude and longitude coordinates, either exact or absolute
+clean &lt;- cc_equ(clean)
+step_counts[[&quot;after_cc_equ&quot;]] &lt;- count_by_species(clean)
+# Filter occurrences with within a certain radius around country capitals
+clean &lt;- cc_cap(clean)
+step_counts[[&quot;after_cc_cap&quot;]] &lt;- count_by_species(clean)
+# Filter occurrences within a radius around the geographic centroids of political countries and provinces.
+clean &lt;- cc_cen(clean)
+step_counts[[&quot;after_cc_cen&quot;]] &lt;- count_by_species(clean)
+# Filter occurrences with mismatches between geographic coordinates and additional country information
+# Use 1:10m country and land polygons so smaller islands and their occurrences are included.
+countries_10m &lt;- ne_download(scale = 10, type = &quot;countries&quot;, category = &quot;cultural&quot;, returnclass = &quot;sf&quot;)
+clean &lt;- cc_coun(clean, iso3 = &quot;countryCode&quot;, ref = countries_10m, ref_col = &quot;ISO_A3_EH&quot;)
+step_counts[[&quot;after_cc_coun&quot;]] &lt;- count_by_species(clean)
+# Filter occurrences with coordinates outside the reference landmass
+# Use 1:10m land polygons so smaller islands and their occurrences are included.
+land_10m &lt;- ne_download(scale = 10, type = &quot;land&quot;, category = &quot;physical&quot;, returnclass = &quot;sf&quot;)
+clean &lt;- cc_sea(clean, ref = land_10m)
+step_counts[[&quot;after_cc_sea&quot;]] &lt;- count_by_species(clean)
+# Filter occurrences with either zero longitude or latitude and a radius around the point at zero longitude and zero latitude
+clean &lt;- cc_zero(clean)
+step_counts[[&quot;after_cc_zero&quot;]] &lt;- count_by_species(clean)
+# Filter duplicated occurrences based on species name and coordinates, as well as user-defined additional columns.
+clean &lt;- cc_dupl(clean)
+step_counts[[&quot;after_cc_dupl&quot;]] &lt;- count_by_species(clean)
+# cc_inst: flag records near known biodiversity institutions (botanical gardens,
+# herbaria, zoos, museums) to remove likely ex situ / cultivated observations. Buffer size
+# is expanded from default.
+clean &lt;- cc_inst(clean, value = &quot;clean&quot;, buffer = 1000, verbose = TRUE)
+step_counts[[&quot;after_cc_inst&quot;]] &lt;- count_by_species(clean)
+# cc_urb: flag urban occurrences (according to urbanSV, a Spatial Vector from rnaturalearth)
+urbanSV &lt;- ne_download(scale = 10, type = &quot;urban_areas&quot;, category = &quot;cultural&quot;, returnclass = &quot;sf&quot;)
+clean &lt;- cc_urb(clean, value=&quot;clean&quot;, ref=urbanSV, verbose=TRUE)
+step_counts[[&quot;after_cc_urb&quot;]] &lt;- count_by_species(clean)
 
 log_msg(nrow(dat) - nrow(clean), &quot; records removed by record-level tests; &quot;, nrow(clean), &quot; remaining&quot;)</code></pre>
-<div id="geographic-outlier-detection-cc_outl" class="section level2" number="8.1">
-<h2><span class="header-section-number">8.1</span> Geographic outlier
-detection (<code>cc_outl</code>)</h2>
-<p><code>cc_outl()</code> flags records that are statistical geographic
-outliers relative to other records for the same species. It operates per
-species (computing pairwise distances). This step is
-<strong>checkpointed</strong> to <code>cc_outl_flags.rds</code>.</p>
+</div>
+<div id="cc-outl" class="section level1" number="9">
+<h1><span class="header-section-number">9</span> Spatial outlier
+detection (<code>cc_outl</code>) with adaptive per-species
+thresholds</h1>
+<p><code>cc_outl(method = &quot;distance&quot;)</code> flags a record when its
+minimum distance to the nearest conspecific exceeds a threshold
+(<code>tdi</code>, in km). Rather than a single global <code>tdi</code>,
+we compute a <strong>per-species threshold</strong> from the
+distribution of nearest-neighbor (NN) distances:</p>
+<p><span class="math display">\[\text{tdi} = \texttt{nn\_mltpl} \times
+Q(\text{NN distances},\ \texttt{nn\_q})\]</span></p>
+<p>where <span class="math inline">\(Q\)</span> is the quantile
+function. This adaptive approach avoids removing records from disjunct
+but legitimate populations (e.g. island endemics like <em>Quercus
+tomentella</em> on Guadalupe Island), which a fixed global threshold or
+a mean-distance method would flag as outliers.</p>
+<p><strong>Parameters:</strong></p>
+<ul>
+<li><code>nn_q</code> — quantile of the species’ NN distance
+distribution (e.g. 0.9 = 90th percentile). Increasing this value makes
+the filter <strong>less stringent</strong> (larger
+<code>tdi</code>).</li>
+<li><code>nn_mltpl</code> — multiplier applied to that quantile.
+Increasing this value also makes the filter <strong>less
+stringent</strong>.</li>
+<li><code>min_occs</code> — species with fewer than this many unique
+records skip outlier detection entirely.</li>
+<li><code>round_dec</code> — coordinates are rounded to this many
+decimal places and collapsed to unique locations before the outlier
+test, so near-duplicates don’t inflate the nearest-neighbor count. 2
+decimal places ≈ 1.1 km. Flags are mapped back to every record at a
+given rounded location.</li>
+</ul>
+<p>This step is <strong>checkpointed</strong> to
+<code>cc_outl_flags.rds</code>.</p>
 <pre class="r"><code>outl_rds &lt;- file.path(out_dir, &quot;cc_outl_flags.rds&quot;)
+
+# Nearest-neighbor distances (km) among unique locations of one species.
+# Exact duplicates are dropped, matching cc_outl which sets 0 distances to NA.
+nn_dist &lt;- function(d, lon = &quot;decimalLongitude&quot;, lat = &quot;decimalLatitude&quot;) {
+  xy &lt;- unique(d[, c(lon, lat)])
+  if (nrow(xy) &lt; 2) return(NA_real_)
+  dm &lt;- geosphere::distm(xy, fun = geosphere::distHaversine) / 1000
+  diag(dm) &lt;- NA
+  apply(dm, 1, min, na.rm = TRUE)
+}
+# Parameters applied identically to every species. Increasing either nn_q
+# or nn_mltpl makes the filter less stringent
+nn_q     &lt;- 0.9   # quantile of the species&#39; NN distances
+nn_mltpl &lt;- 3.0      # multiplier on that quantile
+min_occs &lt;- 7      # species with fewer records skip outlier detection
+# Coordinates are rounded to this many decimal places and collapsed to unique
+# locations before outlier test, so near-duplicates don&#39;t count as nearest neighbor.
+# 2 decimals = ~1.1 km. Flags mapped back to every record at that rounded location.
+round_dec &lt;- 2
+
+log_msg(&quot;cc_outl parameters: nn_q = &quot;, nn_q, &quot;, nn_mltpl = &quot;, nn_mltpl, &quot;, min_occs = &quot;, min_occs,
+        &quot;, round_dec = &quot;, round_dec)
 
 if (file.exists(outl_rds) &amp;&amp; !FORCE_RERUN) {
   log_msg(&quot;Found existing cc_outl() flags at &quot;, outl_rds, &quot; -- loading from disk&quot;)
   outl_flags &lt;- readRDS(outl_rds)
 } else {
-  log_msg(&quot;Running cc_outl() across &quot;, length(unique(clean$species)),
-          &quot; species (&quot;, N_WORKERS, &quot; workers)...&quot;)
+  log_msg(&quot;Running cc_outl(method=&#39;distance&#39;) with adaptive tdi across &quot;,
+          length(unique(clean$species)), &quot; species...&quot;)
 
-  species_chunks &lt;- split(unique(clean$species),
-                          cut(seq_along(unique(clean$species)), N_WORKERS, labels = FALSE))
-  
-  outl_results &lt;- future_map(species_chunks, function(sp_chunk) {
-    sub &lt;- clean[clean$species %in% sp_chunk, ]
-    flags &lt;- cc_outl(sub, species = &quot;species&quot;, value = &quot;flagged&quot;, verbose = FALSE)
-    tibble(row_id = sub$row_id, outl_flag = flags)
-  }, .progress = FALSE)
-  outl_flags &lt;- bind_rows(outl_results) %&gt;% arrange(row_id)
+  clean$outl_flag &lt;- TRUE
+
+  for (sp in unique(clean$species)) {
+    idx &lt;- which(clean$species == sp)
+    d   &lt;- clean[idx, ]
+    # Round coordinates and keep one record per rounded location
+    d$decimalLongitude &lt;- round(d$decimalLongitude, round_dec)
+    d$decimalLatitude  &lt;- round(d$decimalLatitude, round_dec)
+    loc_key &lt;- paste(d$decimalLongitude, d$decimalLatitude)
+    u   &lt;- d[!duplicated(loc_key), ]
+    nn  &lt;- nn_dist(u)
+    if (all(is.na(nn))) next
+
+    tdi_sp &lt;- nn_mltpl * unname(quantile(nn, nn_q, na.rm = TRUE))
+    log_msg(&quot;  &quot;, sp, &quot;: tdi = &quot;, round(tdi_sp, 1), &quot; km (&quot;, nrow(u), &quot; unique locations)&quot;)
+    # Call cc_outl command on unique rounded locations, using set of custom tdi values
+    u_flag &lt;- cc_outl(u,
+                      species  = &quot;species&quot;,
+                      method   = &quot;distance&quot;,
+                      tdi      = tdi_sp,
+                      min_occs = min_occs,
+                      value    = &quot;flagged&quot;,
+                      verbose  = FALSE)
+    # Map location-level flags back to all records at that location
+    clean$outl_flag[idx] &lt;- u_flag[match(loc_key, loc_key[!duplicated(loc_key)])]
+  }
+  outl_flags &lt;- tibble(row_id = clean$row_id, outl_flag = clean$outl_flag)
+  clean$outl_flag &lt;- NULL
   saveRDS(outl_flags, outl_rds)
 }
 clean &lt;- clean %&gt;%
   left_join(outl_flags, by = &quot;row_id&quot;) %&gt;%
   filter(outl_flag) %&gt;%
   select(-outl_flag)
+step_counts[[&quot;after_cc_outl&quot;]] &lt;- count_by_species(clean)
 log_msg(nrow(clean), &quot; records remaining after cc_outl()&quot;)</code></pre>
 </div>
+<div id="natureserve" class="section level1" number="10">
+<h1><span class="header-section-number">10</span> NatureServe
+state/province nativity filter</h1>
+<p>This step removes US and Canadian records falling in a state or
+province where <a href="https://explorer.natureserve.org/">NatureServe
+Explorer</a> does not list the species as native
+(<code>native = TRUE</code>). NatureServe has subnational data only for
+the US and Canada, so records in Mexico, the Caribbean, or not inside
+exactly one US state / Canadian province polygon, are kept. Species with
+no clean NatureServe match, or no US/Canada subnational data, are
+skipped (kept).</p>
+<p>Name matching is by GBIF accepted name: exact
+<code>scientificName</code> first, then NatureServe synonyms
+(<code>allScientificNames</code>). All matches — and any that aren’t
+exact — are written to <code>natureserve_name_matches.csv</code>. API
+results are <strong>checkpointed</strong> to
+<code>natureserve_nativity.rds</code>.</p>
+<p>Records are assigned to a US state or Canadian province using 1:10m
+Natural Earth admin-1 polygons and point-in-polygon intersection. A
+record is removed only if it falls in exactly one state/province that
+NatureServe does <strong>not</strong> list as native for that
+species.</p>
+<pre class="r"><code>ns_rds &lt;- file.path(out_dir, &quot;natureserve_nativity.rds&quot;)
+ns_api &lt;- &quot;https://explorer.natureserve.org/api/data&quot;
+
+# Search NatureServe species by name; returns a list of results (may be 0 or &gt;1)
+ns_search &lt;- function(name, match_against) {
+  body &lt;- list(criteriaType  = &quot;species&quot;,
+               textCriteria  = list(list(paramType = &quot;textSearch&quot;, searchToken = name,
+                                         matchAgainst = match_against, operator = &quot;equals&quot;)),
+               pagingOptions = list(page = 0, recordsPerPage = 100))
+  res &lt;- request(ns_api) %&gt;% req_url_path_append(&quot;speciesSearch&quot;) %&gt;%
+    req_body_json(body) %&gt;% req_retry(max_tries = 3) %&gt;%
+    req_perform() %&gt;% resp_body_json()
+  res$results
+}
+# Match one GBIF species name to a single NatureServe Element Global UID
+ns_match &lt;- function(sp) {
+  tryCatch({
+    hits &lt;- ns_search(sp, &quot;scientificName&quot;); type &lt;- &quot;exact&quot;
+    if (length(hits) == 0) { hits &lt;- ns_search(sp, &quot;allScientificNames&quot;); type &lt;- &quot;synonym&quot; }
+    if (length(hits) == 0) type &lt;- &quot;none&quot;
+    if (length(hits) &gt; 1)  type &lt;- &quot;ambiguous&quot;
+    tibble(species = sp, match_type = type,
+           ns_name = if (length(hits)) paste(map_chr(hits, &quot;scientificName&quot;), collapse = &quot;; &quot;) else NA_character_,
+           ns_uid  = if (length(hits)) paste(map_chr(hits, &quot;uniqueId&quot;), collapse = &quot;; &quot;) else NA_character_)
+  }, error = function(e) {
+    tibble(species = sp, match_type = paste(&quot;error:&quot;, conditionMessage(e)),
+           ns_name = NA_character_, ns_uid = NA_character_)
+  })
+}
+# US/Canada state/province nativity for one NatureServe taxon
+ns_subnations &lt;- function(sp, uid) {
+  rec &lt;- request(ns_api) %&gt;% req_url_path_append(&quot;taxon&quot;, uid) %&gt;%
+    req_retry(max_tries = 3) %&gt;% req_perform() %&gt;% resp_body_json()
+  nat &lt;- keep(rec$elementNationals, function(n) n$nation$isoCode %in% c(&quot;US&quot;, &quot;CA&quot;))
+  map_dfr(nat, function(n) map_dfr(n$elementSubnationals, function(s) tibble(
+    species   = sp,
+    nation    = n$nation$isoCode,
+    subnation = s$subnation$subnationCode,
+    native    = isTRUE(s$speciesSubnational$native),
+    exotic    = isTRUE(s$speciesSubnational$exotic))))
+}
+# Read NatureServe matches and match to species list
+if (file.exists(ns_rds) &amp;&amp; !FORCE_RERUN) {
+  log_msg(&quot;Found existing NatureServe nativity data at &quot;, ns_rds, &quot; -- loading from disk&quot;)
+  saved &lt;- readRDS(ns_rds)
+  ns_matches &lt;- saved$ns_matches
+  ns_native  &lt;- saved$ns_native
+} else {
+  log_msg(&quot;Matching &quot;, length(unique(clean$species)), &quot; species to NatureServe Explorer...&quot;)
+  ns_matches &lt;- map_dfr(unique(clean$species), ns_match)
+  usable     &lt;- ns_matches %&gt;% filter(match_type %in% c(&quot;exact&quot;, &quot;synonym&quot;))
+  ns_native  &lt;- map2_dfr(usable$species, usable$ns_uid, function(sp, uid) {
+    tryCatch(ns_subnations(sp, uid), error = function(e) {
+      log_msg(&quot;  NatureServe taxon lookup failed for &quot;, sp, &quot;: &quot;, conditionMessage(e)); NULL
+    })
+  })
+  if (nrow(ns_native) == 0) {
+    ns_native &lt;- tibble(species = character(), nation = character(), subnation = character(),
+                        native = logical(), exotic = logical())
+  }
+  # NatureServe codes Newfoundland and Labrador separately; ISO combines them as NL
+  ns_native$subnation[ns_native$subnation %in% c(&quot;NF&quot;, &quot;LB&quot;)] &lt;- &quot;NL&quot;
+  saveRDS(list(ns_matches = ns_matches, ns_native = ns_native), ns_rds)
+}
+write_csv(ns_matches, file.path(out_dir, &quot;natureserve_name_matches.csv&quot;))
+for (i in which(ns_matches$match_type != &quot;exact&quot;)) {
+  log_msg(&quot;  NatureServe match not exact -- &quot;, ns_matches$species[i], &quot;: &quot;,
+          ns_matches$match_type[i], &quot; (&quot;, ns_matches$ns_name[i], &quot;)&quot;)
+}
+assessed_spp &lt;- unique(ns_native$species)
+for (sp in setdiff(ns_matches$species[ns_matches$match_type %in% c(&quot;exact&quot;, &quot;synonym&quot;)], assessed_spp)) {
+  log_msg(&quot;  &quot;, sp, &quot;: no US/Canada subnational data in NatureServe -- skipped&quot;)
+}
+
+# Assign each record to a US state or Canadian province (ISO 3166-2 suffix)
+admin1 &lt;- ne_download(scale = 10, type = &quot;states&quot;, category = &quot;cultural&quot;, returnclass = &quot;sf&quot;) %&gt;%
+  filter(iso_a2 %in% c(&quot;US&quot;, &quot;CA&quot;)) %&gt;%
+  transmute(nation = iso_a2, subnation = sub(&quot;^[A-Z]{2}-&quot;, &quot;&quot;, iso_3166_2)) %&gt;%
+  st_make_valid()
+pts &lt;- st_as_sf(clean[, c(&quot;decimalLongitude&quot;, &quot;decimalLatitude&quot;)],
+                coords = c(&quot;decimalLongitude&quot;, &quot;decimalLatitude&quot;), crs = st_crs(admin1))
+s2_old &lt;- sf_use_s2(FALSE)   # planar point-in-polygon; avoids s2 invalid-geometry errors
+hits &lt;- suppressMessages(st_intersects(pts, admin1))
+sf_use_s2(s2_old)
+one &lt;- lengths(hits) == 1    # points in no polygon (or &gt;1) can&#39;t be assessed; kept
+rec_nation &lt;- rec_sub &lt;- rep(NA_character_, nrow(clean))
+rec_nation[one] &lt;- admin1$nation[unlist(hits[one])]
+rec_sub[one]    &lt;- admin1$subnation[unlist(hits[one])]
+
+# Keep records unless assessable and not in a NatureServe native state/province
+native_key &lt;- with(ns_native[ns_native$native, ], paste(species, nation, subnation))
+assess  &lt;- one &amp; clean$species %in% assessed_spp
+ns_keep &lt;- !assess | paste(clean$species, rec_nation, rec_sub) %in% native_key
+
+ns_removed &lt;- tibble(species = clean$species, nation = rec_nation, subnation = rec_sub)[!ns_keep, ] %&gt;%
+  count(species, nation, subnation, name = &quot;n_removed&quot;)
+write_csv(ns_removed, file.path(out_dir, &quot;natureserve_removed_by_species_state.csv&quot;))
+clean &lt;- clean[ns_keep, ]
+step_counts[[&quot;after_natureserve&quot;]] &lt;- count_by_species(clean)
+log_msg(sum(!ns_keep), &quot; records removed by NatureServe nativity filter; &quot;, nrow(clean), &quot; remaining&quot;)</code></pre>
 </div>
-<div id="coordinate-precision-filter" class="section level1" number="9">
-<h1><span class="header-section-number">9</span> Coordinate precision
+<div id="coordinate-precision-filter" class="section level1" number="11">
+<h1><span class="header-section-number">11</span> Coordinate precision
 filter</h1>
 <p>This step removes any record whose reported
 <code>coordinateUncertaintyInMeters</code> exceeds the threshold set in
@@ -2066,11 +2324,12 @@ inspected separately later on.</p>
 <pre class="r"><code>clean &lt;- clean %&gt;%
   filter(is.na(coordinateUncertaintyInMeters) |
            (coordinateUncertaintyInMeters / 1000) &lt;= coord_uncertainty_km)
+step_counts[[&quot;after_precision&quot;]] &lt;- count_by_species(clean)
 log_msg(nrow(clean), &quot; records remaining after precision filter (&lt;= &quot;,
         coord_uncertainty_km, &quot; km)&quot;)</code></pre>
 </div>
-<div id="coordinatecleaner-dataset-level-tests" class="section level1" number="10">
-<h1><span class="header-section-number">10</span> CoordinateCleaner:
+<div id="coordinatecleaner-dataset-level-tests" class="section level1" number="12">
+<h1><span class="header-section-number">12</span> CoordinateCleaner:
 dataset-level tests</h1>
 <p>These tests evaluate coordinate patterns across entire GBIF datasets
 (identified by <code>datasetKey</code>), flagging whole datasets rather
@@ -2083,7 +2342,8 @@ values are incorrectly recorded as decimal degrees.</p>
 coordinates show an unusually regular lattice pattern, indicating that
 points were assigned to grid-cell centroids rather than actual sampling
 locations.</p>
-<p>Diagnostic reports are written to
+<p>The tests are parallelized across dataset chunks. Diagnostic reports
+(with human-readable dataset titles looked up from GBIF) are written to
 <code>ddmm_conversion_flags_by_dataset.csv</code> and
 <code>rasterized_sampling_flags_by_dataset.csv</code> for manual review.
 This step is <strong>checkpointed</strong> to
@@ -2102,10 +2362,10 @@ if (file.exists(dataset_rds) &amp;&amp; !FORCE_RERUN) {
   dataset_ids &lt;- unique(clean$datasetKey)
   dataset_chunks &lt;- split(dataset_ids,
                           cut(seq_along(dataset_ids), N_WORKERS, labels = FALSE))
-  
+
   chunk_results &lt;- future_map(dataset_chunks, function(ds_chunk) {
     sub &lt;- clean[clean$datasetKey %in% ds_chunk, ]
-    
+
     # tryCatch: cd_ddmm() can fail on datasets with very few records (binom.test
     # receives invalid n &lt; x). Treat such chunks as passing (all TRUE).
     ddmm_ds &lt;- tryCatch({
@@ -2120,10 +2380,11 @@ if (file.exists(dataset_rds) &amp;&amp; !FORCE_RERUN) {
       cd_ddmm(sub, lon = &quot;decimalLongitude&quot;, lat = &quot;decimalLatitude&quot;,
               ds = &quot;datasetKey&quot;, diff = 1, value = &quot;flagged&quot;)
     }, error = function(e) rep(TRUE, nrow(sub)))
-    
+
     round_ds &lt;- tryCatch({
-      cd_round(sub, lon = &quot;decimalLongitude&quot;, lat = &quot;decimalLatitude&quot;,
-               ds = &quot;datasetKey&quot;, T1 = 7, value = &quot;dataset&quot;, graphs = FALSE)
+      res &lt;- cd_round(sub, lon = &quot;decimalLongitude&quot;, lat = &quot;decimalLatitude&quot;,
+                      ds = &quot;datasetKey&quot;, T1 = 7, value = &quot;dataset&quot;, graphs = FALSE)
+      tibble::rownames_to_column(res, var = &quot;datasetKey&quot;)
     }, error = function(e) {
       message(&quot;  cd_round() failed for a chunk (&quot;, length(ds_chunk), &quot; datasets): &quot;, conditionMessage(e))
       NULL
@@ -2132,23 +2393,52 @@ if (file.exists(dataset_rds) &amp;&amp; !FORCE_RERUN) {
       cd_round(sub, lon = &quot;decimalLongitude&quot;, lat = &quot;decimalLatitude&quot;,
                ds = &quot;datasetKey&quot;, T1 = 7, value = &quot;flagged&quot;, graphs = FALSE)
     }, error = function(e) rep(TRUE, nrow(sub)))
-    
+
     list(
       ddmm_report  = ddmm_ds,
       round_report = round_ds,
       flags        = tibble(row_id = sub$row_id, ddmm_flag = ddmm_fl, round_flag = round_fl)
     )
   }, .progress = FALSE)
-  
+
   ddmm_report  &lt;- bind_rows(map(chunk_results, &quot;ddmm_report&quot;))
   round_report &lt;- bind_rows(map(chunk_results, &quot;round_report&quot;))
   flags_all    &lt;- bind_rows(map(chunk_results, &quot;flags&quot;)) %&gt;% arrange(row_id)
   ddmm_flags   &lt;- flags_all$ddmm_flag
   round_flags  &lt;- flags_all$round_flag
-  
+
+  # Map datasetKey -&gt; species name(s) and dataset title so the CSVs are easier to interpret
+  ds_species_map &lt;- clean %&gt;%
+    distinct(datasetKey, species) %&gt;%
+    group_by(datasetKey) %&gt;%
+    summarise(species_names = paste(species, collapse = &quot;; &quot;), .groups = &quot;drop&quot;)
+
+  # Look up human-readable dataset titles from GBIF
+  log_msg(&quot;Looking up dataset titles from GBIF for &quot;, length(unique(clean$datasetKey)), &quot; datasets...&quot;)
+  ds_titles &lt;- tibble(datasetKey = unique(clean$datasetKey)) %&gt;%
+    mutate(dataset_title = map_chr(datasetKey, function(k) {
+      tryCatch({
+        info &lt;- rgbif::datasets(uuid = k)
+        info$data$title %||% k
+      }, error = function(e) k)
+    }))
+
+  ds_info &lt;- ds_species_map %&gt;% left_join(ds_titles, by = &quot;datasetKey&quot;)
+
+  if (!is.null(ddmm_report) &amp;&amp; nrow(ddmm_report) &gt; 0 &amp;&amp; &quot;datasetKey&quot; %in% names(ddmm_report)) {
+    ddmm_report &lt;- ddmm_report %&gt;%
+      left_join(ds_info, by = &quot;datasetKey&quot;) %&gt;%
+      relocate(dataset_title, species_names, .before = 1)
+  }
+  if (!is.null(round_report) &amp;&amp; nrow(round_report) &gt; 0 &amp;&amp; &quot;datasetKey&quot; %in% names(round_report)) {
+    round_report &lt;- round_report %&gt;%
+      left_join(ds_info, by = &quot;datasetKey&quot;) %&gt;%
+      select(-dataset) %&gt;%
+      relocate(dataset_title, species_names, .before = 1)
+  }
   write_csv(ddmm_report, file.path(out_dir, &quot;ddmm_conversion_flags_by_dataset.csv&quot;))
   write_csv(round_report, file.path(out_dir, &quot;rasterized_sampling_flags_by_dataset.csv&quot;))
-  
+
   saveRDS(list(ddmm_report = ddmm_report, round_report = round_report,
                ddmm_flags = ddmm_flags, round_flags = round_flags),
           dataset_rds)
@@ -2158,13 +2448,98 @@ if (file.exists(dataset_rds) &amp;&amp; !FORCE_RERUN) {
 # NOTE: these are dataset-level tests, so review ddmm_conversion_flags_by_dataset.csv
 # and rasterized_sampling_flags_by_dataset.csv before treating this as final -
 # a flagged dataset may still contain a mix of good and bad records.
-clean_final &lt;- clean[ddmm_flags &amp; round_flags, ]
+clean_after_ddmm &lt;- clean[ddmm_flags, ]
+step_counts[[&quot;after_cd_ddmm&quot;]] &lt;- count_by_species(clean_after_ddmm)
+
+clean_final &lt;- clean_after_ddmm[round_flags[ddmm_flags], ]
+step_counts[[&quot;after_cd_round&quot;]] &lt;- count_by_species(clean_final)
+
 log_msg(nrow(clean) - nrow(clean_final),
         &quot; records removed for belonging to a flagged dataset (ddmm/rasterized tests)&quot;)
-log_msg(nrow(clean_final), &quot; final cleaned records&quot;)</code></pre>
+log_msg(nrow(clean_final), &quot; records remaining after dataset-level tests&quot;)</code></pre>
 </div>
-<div id="save-outputs" class="section level1" number="11">
-<h1><span class="header-section-number">11</span> Save outputs</h1>
+<div id="maximum-occurrence-filter-spatial-downsampling" class="section level1" number="13">
+<h1><span class="header-section-number">13</span> Maximum occurrence
+filter (spatial downsampling)</h1>
+<p>Species with more than <code>max_occs</code> occurrences are
+downsampled using an equal-area grid (<a href="https://epsg.io/6933">EPSG:6933</a>) of <code>thin_cell_km2</code>
+cells. This allows us to process especially large occurrence datasets
+downstream in our analyses. The algorithm:</p>
+<ol style="list-style-type: decimal">
+<li>Project all occurrences for the species to the equal-area CRS.</li>
+<li>Assign each record to a grid cell.</li>
+<li>Keep one random occurrence per occupied cell.</li>
+<li>If that leaves fewer than <code>max_occs</code>, randomly add back
+records from shared cells until exactly <code>max_occs</code>
+remain.</li>
+<li>If it leaves more than <code>max_occs</code>, randomly cut the
+one-per-cell set to <code>max_occs</code>.</li>
+</ol>
+<p>This ensures that the spatial spread of retained records is maximized
+while capping the total count. The random seed (<code>thin_seed</code>)
+makes the result reproducible.</p>
+<pre class="r"><code>max_occs      &lt;- 10000   # species with more occurrences than this are downsampled
+thin_cell_km2 &lt;- 0.5     # area (km^2) of grid cells used for downsampling
+thin_seed     &lt;- 42      # random seed, so downsampling is reproducible
+
+log_msg(&quot;Maximum occurrence filter parameters: max_occs = &quot;, max_occs,
+        &quot;, thin_cell_km2 = &quot;, thin_cell_km2, &quot;, thin_seed = &quot;, thin_seed)
+
+set.seed(thin_seed)
+cell_m    &lt;- sqrt(thin_cell_km2) * 1000   # grid cell side length, in meters
+sp_n      &lt;- table(clean_final$species)
+big_spp   &lt;- names(sp_n)[sp_n &gt; max_occs]
+thin_keep &lt;- rep(TRUE, nrow(clean_final))
+log_msg(length(big_spp), &quot; species exceed &quot;, max_occs, &quot; occurrences and will be downsampled&quot;)
+
+for (sp in big_spp) {
+  idx &lt;- sample(which(clean_final$species == sp))   # random order of this species&#39; records
+  xy  &lt;- st_coordinates(st_transform(
+    st_as_sf(clean_final[idx, c(&quot;decimalLongitude&quot;, &quot;decimalLatitude&quot;)],
+             coords = c(&quot;decimalLongitude&quot;, &quot;decimalLatitude&quot;), crs = 4326), 6933))
+  cell    &lt;- paste(floor(xy[, 1] / cell_m), floor(xy[, 2] / cell_m))
+  first   &lt;- !duplicated(cell)                      # one random record per occupied cell
+  n_extra &lt;- max(0, max_occs - sum(first))          # top-up needed to reach max_occs
+  keep    &lt;- first | (!first &amp; cumsum(!first) &lt;= n_extra)
+  thin_keep[idx] &lt;- keep &amp; cumsum(keep) &lt;= max_occs   # random cut if cells &gt; max_occs
+  log_msg(&quot;  &quot;, sp, &quot;: &quot;, length(idx), &quot; -&gt; &quot;, sum(thin_keep[idx]),
+          &quot; occurrences (&quot;, sum(first), &quot; occupied cells)&quot;)
+}
+clean_final &lt;- clean_final[thin_keep, ]
+step_counts[[&quot;after_max_occs&quot;]] &lt;- count_by_species(clean_final)
+log_msg(sum(!thin_keep), &quot; records removed by maximum occurrence filter; &quot;,
+        nrow(clean_final), &quot; final cleaned records&quot;)</code></pre>
+</div>
+<div id="save-outputs" class="section level1" number="14">
+<h1><span class="header-section-number">14</span> Save outputs</h1>
+<div id="per-species-filtering-summary" class="section level2" number="14.1">
+<h2><span class="header-section-number">14.1</span> Per-species
+filtering summary</h2>
+<p>A CSV is written where each row is a species and each column shows
+the occurrence count after each pipeline step, so it’s clear where
+records are being lost. This is a particularly useful file for
+monitoring the results of this script.</p>
+<pre class="r"><code>all_species &lt;- unique(dat_raw$species)
+raw_counts &lt;- dat_raw %&gt;% group_by(species) %&gt;% summarise(n = n(), .groups = &quot;drop&quot;) %&gt;%
+  tibble::deframe()
+
+filtering_summary &lt;- tibble(species = all_species)
+filtering_summary$raw_download &lt;- raw_counts[filtering_summary$species]
+for (step_name in names(step_counts)) {
+  filtering_summary[[step_name]] &lt;- step_counts[[step_name]][filtering_summary$species]
+}
+
+# Replace NAs with 0 (species lost at that step have no rows remaining)
+filtering_summary &lt;- filtering_summary %&gt;%
+  mutate(across(-species, ~ replace_na(.x, 0L)))
+
+write_csv(filtering_summary, file.path(out_dir, &quot;filtering_summary_by_species.csv&quot;))
+log_msg(&quot;Filtering summary written to filtering_summary_by_species.csv (&quot;,
+        nrow(filtering_summary), &quot; species)&quot;)</code></pre>
+</div>
+<div id="per-species-csvs" class="section level2" number="14.2">
+<h2><span class="header-section-number">14.2</span> Per-species
+CSVs</h2>
 <p>Cleaned records are written to one CSV per species in
 <code>gbif_clean_output/species_csvs/</code>. Coordinate column names
 are lowercased to <code>decimallongitude</code> and
@@ -2172,8 +2547,7 @@ are lowercased to <code>decimallongitude</code> and
 For synonym cases where GBIF’s accepted name differs from the input
 name, the output filename includes both:
 <code>InputName_AcceptedName_Nn_YYYY-MM-DD.csv</code>.</p>
-<pre class="r"><code># Rename column names, into a format more useful for GFS
-clean_final &lt;- clean_final %&gt;%
+<pre class="r"><code>clean_final &lt;- clean_final %&gt;%
   select(-row_id) %&gt;%
   rename(decimallongitude = decimalLongitude, decimallatitude = decimalLatitude)
 species_dir &lt;- file.path(out_dir, &quot;species_csvs&quot;)
@@ -2181,7 +2555,7 @@ dir.create(species_dir, showWarnings = FALSE)
 
 for (sp in unique(clean_final$species)) {
   sp_data &lt;- clean_final[clean_final$species == sp, ]
-  
+
   # If GBIF&#39;s accepted name differs from the input name, prepend the input name
   input_match &lt;- name_lookup$input_name[name_lookup$gbif_name == sp]
   if (length(input_match) == 1 &amp;&amp; input_match != sp) {
@@ -2197,17 +2571,16 @@ elapsed &lt;- round(difftime(Sys.time(), script_start, units = &quot;mins&quot;)
 log_msg(&quot;=== Done in &quot;, elapsed, &quot; minutes. Cleaned data written to: &quot;,
         species_dir, &quot; (one CSV per species) ===&quot;)</code></pre>
 </div>
-<div id="reconciliation-missing-species" class="section level1" number="12">
-<h1><span class="header-section-number">12</span> Reconciliation:
+</div>
+<div id="reconciliation-missing-species" class="section level1" number="15">
+<h1><span class="header-section-number">15</span> Reconciliation:
 missing species</h1>
 <p>Not every input species will have records in the final output. This
 section identifies which species are missing and diagnoses why by
 checking whether they were present at each pipeline stage. Species whose
 input name was a synonym (with records present under the GBIF accepted
 name) are excluded from the “missing” count.</p>
-<pre class="r"><code># Reconcile: which input species have no records in the final output, and why?
-# Exclude synonym species that DO have output under their accepted name
-synonym_inputs &lt;- name_lookup$input_name[name_lookup$gbif_name %in% unique(clean_final$species)]
+<pre class="r"><code>synonym_inputs &lt;- name_lookup$input_name[name_lookup$gbif_name %in% unique(clean_final$species)]
 missing_spp &lt;- setdiff(species_list, c(unique(clean_final$species), synonym_inputs))
 if (length(missing_spp) &gt; 0) {
   log_msg(length(missing_spp), &quot; species from the input list have no final output:&quot;)
